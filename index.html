@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Migration handoff checker — offline trial</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:66rem;margin:2rem auto;padding:0 1rem;color:#18202a}textarea{box-sizing:border-box;width:100%;min-height:22rem;font:14px/1.4 ui-monospace,monospace}button{font:inherit;padding:.45rem .85rem;margin:.3rem .4rem .3rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f5f7;padding:1rem;border-radius:.3rem}label{font-weight:600}.note{border-left:4px solid #40709a;padding-left:1rem}#status{font-weight:600}</style>
+</head>
+<body>
+<h1>Migration handoff checker</h1>
+<p class="note">Offline trial: paste a handoff JSON object. Nothing is uploaded or saved by this page. This checks declarations and reference fields only; it does not access websites or verify evidence. Ready means ready for human review, not completed, accepted, or certified. Avoid sensitive information on shared devices.</p>
+<p>The example is fictional. Replace it with your own JSON and select Check. Inputs and outputs are not retained by this page after reload.</p>
+<label for="input">Handoff JSON</label>
+<textarea id="input" spellcheck="false">{
+  &quot;snapshot_ref&quot;: &quot;fictional inventory 2026-01&quot;,
+  &quot;sources&quot;: [
+    {&quot;id&quot;: &quot;M-01&quot;, &quot;source_url&quot;: &quot;/visit&quot;, &quot;decision&quot;: &quot;combine&quot;, &quot;destination&quot;: &quot;/appointments&quot;, &quot;decision_approval_ref&quot;: &quot;fictional approval D-01&quot;, &quot;old_url_action&quot;: &quot;redirect&quot;, &quot;old_url_target&quot;: &quot;/appointments&quot;, &quot;old_url_approval_ref&quot;: &quot;fictional approval D-03&quot;},
+    {&quot;id&quot;: &quot;M-02&quot;, &quot;source_url&quot;: &quot;/hours&quot;, &quot;decision&quot;: &quot;combine&quot;, &quot;destination&quot;: &quot;/appointments&quot;, &quot;decision_approval_ref&quot;: &quot;fictional approval D-01&quot;, &quot;old_url_action&quot;: &quot;redirect&quot;, &quot;old_url_target&quot;: &quot;/appointments&quot;, &quot;old_url_approval_ref&quot;: &quot;fictional approval D-03&quot;},
+    {&quot;id&quot;: &quot;M-03&quot;, &quot;source_url&quot;: &quot;/old-faq&quot;, &quot;decision&quot;: &quot;pending&quot;, &quot;old_url_action&quot;: &quot;pending&quot;}
+  ],
+  &quot;checks&quot;: {
+    &quot;inventory&quot;: {&quot;status&quot;: &quot;pass&quot;, &quot;evidence_ref&quot;: &quot;fictional inventory review&quot;},
+    &quot;internal_links&quot;: {&quot;status&quot;: &quot;not_checked&quot;},
+    &quot;destination_staging&quot;: {&quot;status&quot;: &quot;fail&quot;},
+    &quot;old_url_staging&quot;: {&quot;status&quot;: &quot;not_checked&quot;},
+    &quot;destination_live&quot;: {&quot;status&quot;: &quot;not_checked&quot;},
+    &quot;old_url_live&quot;: {&quot;status&quot;: &quot;not_checked&quot;}
+  }
+}</textarea>
+<div><button id="check" type="button">Check</button><button id="clear" type="button">Clear</button></div>
+<p id="status" role="status" aria-live="polite">Not checked.</p>
+<pre id="result" aria-label="Detailed results"></pre>
+<details><summary>Compatibility and limits</summary><p>Rules follow the accompanying Python handoff checker for ordinary JSON inputs. The browser uses JavaScript JSON parsing and whitespace handling, which can differ for unusual Unicode whitespace or extreme numbers. It has no Python command-line exit code and does not read a file directly. Duplicate JSON keys follow the parser's last-key-wins behavior. No URL format, redirect chain, live status, approval authenticity, completeness, or evidence quality is independently checked. Results are a checklist, not legal or technical certification.</p></details>
+<script>
+'use strict';
+(() => {
+ const checks = ['inventory','internal_links','destination_staging','old_url_staging','destination_live','old_url_live'];
+ const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+ const filled = x => typeof x === 'string' && x.trim().length > 0;
+ const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+ function evaluate(data) {
+  const errors = [], blockers = [];
+  if (!object(data)) return {valid:false,ready_for_review:false,errors:['root must be an object'],blockers:[]};
+  if (!filled(own(data,'snapshot_ref'))) errors.push('snapshot_ref is required');
+  let sources = own(data,'sources');
+  if (!Array.isArray(sources) || !sources.length) { errors.push('sources must be a nonempty list'); sources = []; }
+  const ids = new Set(), urls = new Set();
+  sources.forEach((item, i) => {
+   const label = `source[${i+1}]`;
+   if (!object(item)) { errors.push(label + ' must be an object'); return; }
+   for (const [field,seen] of [['id',ids],['source_url',urls]]) {
+    const value = own(item,field);
+    if (!filled(value)) errors.push(`${label}.${field} is required`);
+    else if (seen.has(value.trim())) errors.push(`${label}.${field} duplicates an earlier source`);
+    else seen.add(value.trim());
+   }
+   const decision = own(item,'decision');
+   if (!['combine','keep','retire','pending'].includes(decision)) errors.push(label + '.decision is invalid');
+   else if (decision === 'pending') blockers.push(label + ': disposition pending');
+   else if (!filled(own(item,'decision_approval_ref'))) blockers.push(label + ': disposition approval reference missing');
+   if (['combine','keep'].includes(decision) && !filled(own(item,'destination'))) blockers.push(label + ': destination missing');
+   const action = own(item,'old_url_action');
+   if (!['redirect','gone','retain','pending'].includes(action)) errors.push(label + '.old_url_action is invalid');
+   else if (action === 'pending') blockers.push(label + ': old URL handling pending');
+   else {
+    if (!filled(own(item,'old_url_approval_ref'))) blockers.push(label + ': old URL handling approval reference missing');
+    if (action === 'redirect') {
+     const target = own(item,'old_url_target'), source = own(item,'source_url');
+     if (!filled(target)) blockers.push(label + ': redirect target missing');
+     else if (filled(source) && source.trim() === target.trim()) blockers.push(label + ': redirect target matches source URL');
+    }
+   }
+  });
+  let allChecks = own(data,'checks');
+  if (!object(allChecks)) { errors.push('checks must be an object'); allChecks = {}; }
+  for (const name of checks) {
+   const check = own(allChecks,name);
+   if (!object(check)) { errors.push(`checks.${name} must be an object`); continue; }
+   const status = own(check,'status');
+   if (!['pass','fail','not_checked','excluded'].includes(status)) errors.push(`checks.${name}.status is invalid`);
+   else if (status === 'pass') { if (!filled(own(check,'evidence_ref'))) blockers.push(`${name}: pass requires evidence reference`); }
+   else if (status === 'excluded') { if (!filled(own(check,'reason')) || !filled(own(check,'approval_ref'))) blockers.push(`${name}: exclusion requires reason and approval reference`); }
+   else blockers.push(`${name}: ${status}`);
+  }
+  return {valid:errors.length===0,ready_for_review:errors.length===0 && blockers.length===0,source_count:sources.length,errors,blockers,scope_note:'References and declarations are not independently verified; no website is accessed. Ready means ready for human review, not completed, accepted, or certified.'};
+ }
+ const input = document.getElementById('input'), result = document.getElementById('result'), status = document.getElementById('status');
+ document.getElementById('check').addEventListener('click', () => {
+  result.textContent = '';
+  try {
+   const data = JSON.parse(input.value), report = evaluate(data);
+   status.textContent = report.ready_for_review ? 'Ready for human review' : report.valid ? 'Not ready for review' : 'Invalid handoff';
+   result.textContent = JSON.stringify(report,null,2);
+  } catch (error) { status.textContent = 'Input error: invalid JSON'; result.textContent = 'Enter a valid JSON value. Non-standard constants such as NaN and Infinity are not accepted.'; }
+ });
+ document.getElementById('clear').addEventListener('click', () => { input.value = ''; result.textContent = ''; status.textContent = 'Not checked.'; input.focus(); });
+})();
+</script>
+</body>
+</html>
